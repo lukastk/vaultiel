@@ -5,7 +5,7 @@
  */
 
 import type { Heading } from "../types.js";
-import { findCodeBlockRanges, isLineInFencedCodeBlock } from "./code-block.js";
+import { CodeBlockLookup, findCodeBlockRanges } from "./code-block.js";
 
 // ATX-style heading: # through ######, with optional trailing ^block-id
 const HEADING = /^(#{1,6})\s+(.+?)(?:\s+\^[a-zA-Z0-9_-]+)?\s*$/;
@@ -51,7 +51,7 @@ export function slugify(text: string): string {
 
 /** Parse all headings from content. */
 export function parseHeadings(content: string): Heading[] {
-  const codeRanges = findCodeBlockRanges(content);
+  const code = new CodeBlockLookup(findCodeBlockRanges(content));
   const headings: Heading[] = [];
   const slugCounts = new Map<string, number>();
 
@@ -61,7 +61,7 @@ export function parseHeadings(content: string): Heading[] {
     const line = lines[lineIdx];
 
     // Skip lines inside fenced code blocks
-    if (isLineInFencedCodeBlock(lineNum, codeRanges)) continue;
+    if (code.inFencedLine(lineNum)) continue;
 
     const match = HEADING.exec(line);
     if (!match) continue;

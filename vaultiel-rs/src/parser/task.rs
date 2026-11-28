@@ -1,7 +1,7 @@
 //! Task parsing with generic emoji metadata fields.
 
 use crate::config::{EmojiValueType, TaskConfig};
-use crate::parser::code_block::find_code_block_ranges;
+use crate::parser::code_block::{find_code_block_ranges, CodeBlockLookup};
 use crate::parser::wikilink::parse_links;
 use crate::types::{HierarchicalTask, Task, TaskChild, TaskLink, TaskLocation, TaskTextItem};
 use regex::Regex;
@@ -44,7 +44,7 @@ static NUMBER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// Parse all tasks from content.
 pub fn parse_tasks(content: &str, file_path: &PathBuf, config: &TaskConfig) -> Vec<Task> {
     let lines: Vec<&str> = content.lines().collect();
-    let code_ranges = find_code_block_ranges(content);
+    let code = CodeBlockLookup::new(&find_code_block_ranges(content));
     let mut tasks = Vec::new();
     let mut parent_stack: Vec<(usize, usize)> = Vec::new(); // (indent, line_number)
 
@@ -52,7 +52,7 @@ pub fn parse_tasks(content: &str, file_path: &PathBuf, config: &TaskConfig) -> V
         let line_num = line_idx + 1;
 
         // Skip lines inside fenced code blocks (not inline code spans)
-        if code_ranges.iter().any(|range| range.is_fenced && line_num >= range.start_line && line_num <= range.end_line) {
+        if code.in_fenced_line(line_num) {
             continue;
         }
 
@@ -421,7 +421,7 @@ fn add_child_to_tree(
 /// Non-task list items at top level (no task ancestor) are ignored.
 pub fn parse_task_trees(content: &str, file_path: &PathBuf, config: &TaskConfig) -> Vec<TaskChild> {
     let lines: Vec<&str> = content.lines().collect();
-    let code_ranges = find_code_block_ranges(content);
+    let code = CodeBlockLookup::new(&find_code_block_ranges(content));
     let mut result: Vec<TaskChild> = Vec::new();
     // Stack: (indent, pointer into tree). We use indices to navigate.
     // Each entry: (indent_level, is_task, index_path)
@@ -432,7 +432,7 @@ pub fn parse_task_trees(content: &str, file_path: &PathBuf, config: &TaskConfig)
         let line_num = line_idx + 1;
 
         // Skip lines inside fenced code blocks (not inline code spans)
-        if code_ranges.iter().any(|range| range.is_fenced && line_num >= range.start_line && line_num <= range.end_line) {
+        if code.in_fenced_line(line_num) {
             continue;
         }
 

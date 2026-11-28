@@ -1,6 +1,6 @@
 //! Block ID parsing (^block-id).
 
-use crate::parser::code_block::{find_code_block_ranges, is_line_in_fenced_code_block};
+use crate::parser::code_block::{find_code_block_ranges, CodeBlockLookup};
 use crate::types::{BlockId, BlockType};
 use regex::Regex;
 use std::sync::LazyLock;
@@ -13,14 +13,14 @@ static BLOCK_ID: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Parse all block IDs from content.
 pub fn parse_block_ids(content: &str) -> Vec<BlockId> {
-    let code_ranges = find_code_block_ranges(content);
+    let code = CodeBlockLookup::new(&find_code_block_ranges(content));
     let mut block_ids = Vec::new();
 
     for (line_idx, line) in content.lines().enumerate() {
         let line_num = line_idx + 1; // 1-indexed
 
         // Skip lines inside fenced code blocks
-        if is_line_in_fenced_code_block(line_num, &code_ranges) {
+        if code.in_fenced_line(line_num) {
             continue;
         }
 

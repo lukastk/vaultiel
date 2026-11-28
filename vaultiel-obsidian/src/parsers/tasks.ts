@@ -5,7 +5,7 @@
  */
 
 import type { Task, TaskLink, TaskConfig, TaskChild, TaskNode, TaskTextItem, EmojiFieldDef } from "../types.js";
-import { findCodeBlockRanges } from "./code-block.js";
+import { CodeBlockLookup, findCodeBlockRanges } from "./code-block.js";
 
 // Task line: optional indent, list marker (-, *, +, digits.), [symbol], then the rest
 const TASK_REGEX = /^(\s*)([-*+]|\d+\.) \[(.)\] (.*)$/;
@@ -253,7 +253,7 @@ export function parseTasks(
   config: TaskConfig,
 ): Task[] {
   const lines = content.split("\n");
-  const codeRanges = findCodeBlockRanges(content);
+  const code = new CodeBlockLookup(findCodeBlockRanges(content));
   const tasks: Task[] = [];
   const parentStack: Array<{ indent: number; line: number }> = [];
 
@@ -262,7 +262,7 @@ export function parseTasks(
     const line = lines[lineIdx]!;
 
     // Skip lines inside fenced code blocks (not inline code spans)
-    if (codeRanges.some((r) => r.isFenced && lineNum >= r.startLine && lineNum <= r.endLine)) continue;
+    if (code.inFencedLine(lineNum)) continue;
 
     const match = TASK_REGEX.exec(line);
     if (!match) {
@@ -338,7 +338,7 @@ export function parseTaskTrees(
   config: TaskConfig,
 ): TaskChild[] {
   const lines = content.split("\n");
-  const codeRanges = findCodeBlockRanges(content);
+  const code = new CodeBlockLookup(findCodeBlockRanges(content));
   const result: TaskChild[] = [];
   // Stack: (indent, indexPath). indexPath navigates from root to the node.
   const stack: Array<{ indent: number; path: number[] }> = [];
@@ -348,7 +348,7 @@ export function parseTaskTrees(
     const line = lines[lineIdx]!;
 
     // Skip lines inside fenced code blocks (not inline code spans)
-    if (codeRanges.some((r) => r.isFenced && lineNum >= r.startLine && lineNum <= r.endLine)) continue;
+    if (code.inFencedLine(lineNum)) continue;
 
     // Try task regex first
     const taskMatch = TASK_REGEX.exec(line);

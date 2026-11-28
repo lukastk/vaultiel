@@ -5,35 +5,30 @@
  */
 
 import type { Tag } from "../types.js";
-import { findCodeBlockRanges, isInCodeBlock } from "./code-block.js";
+import { CodeBlockLookup, findCodeBlockRanges, LineIndex } from "./code-block.js";
 
 // Tag pattern: # followed by letter/underscore, then word chars, hyphens, and slashes.
 // Must not be preceded by a word character or &.
 const TAG = /(?:^|[^\w&])#([a-zA-Z_][\w/-]*)/g;
 
-/** Check if a position is inside a wikilink. */
+/**
+ * Check if a position is inside a wikilink: the nearest `[[` before it is not
+ * closed before it, and a `]]` follows. Searches in place rather than slicing,
+ * since this runs once per tag.
+ */
 function isInWikilink(content: string, pos: number): boolean {
-  const before = content.slice(0, pos);
-  const after = content.slice(pos);
-
-  const lastOpen = before.lastIndexOf("[[");
-  const lastClose = before.lastIndexOf("]]");
-
-  if (lastOpen !== -1 && lastClose !== -1) {
-    if (lastOpen > lastClose) {
-      return after.includes("]]");
-    }
-    return false;
-  }
-  if (lastOpen !== -1 && lastClose === -1) {
-    return after.includes("]]");
-  }
-  return false;
+  // A two-character marker ending at or before `pos` starts at or before `pos - 2`.
+  const lastOpen = pos >= 2 ? content.lastIndexOf("[[", pos - 2) : -1;
+  if (lastOpen === -1) return false;
+  const lastClose = content.lastIndexOf("]]", pos - 2);
+  if (lastClose !== -1 && lastClose > lastOpen) return false;
+  return content.indexOf("]]", pos) !== -1;
 }
 
 /** Parse all tags from content. */
 export function parseTags(content: string): Tag[] {
-  const codeRanges = findCodeBlockRanges(content);
+  const code = new CodeBlockLookup(findCodeBlockRanges(content));
+  const lines = new LineIndex(content);
   const tags: Tag[] = [];
 
   TAG.lastIndex = 0;
@@ -51,18 +46,14 @@ export function parseTags(content: string): Tag[] {
     }
 
     // Skip if inside code block
-    if (isInCodeBlock(hashPos, codeRanges)) continue;
+    if (code.inCode(hashPos)) continue;
 
     // Skip if inside a wikilink
     if (isInWikilink(content, hashPos)) continue;
 
     const tagName = `#${tagMatch}`;
 
-    // Calculate line number (1-indexed)
-    let line = 1;
-    for (let i = 0; i < hashPos; i++) {
-      if (content[i] === "\n") line++;
-    }
+    const line = lines.lineAt(hashPos);
 
     tags.push({ name: tagName, line });
   }

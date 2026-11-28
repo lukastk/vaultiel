@@ -1,6 +1,6 @@
 //! Wikilink and embed parsing.
 
-use crate::parser::code_block::{find_code_block_ranges, is_in_code_block};
+use crate::parser::code_block::{find_code_block_ranges, CodeBlockLookup, LineIndex};
 use crate::types::Link;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -44,7 +44,8 @@ pub fn parse_embeds(content: &str) -> Vec<Link> {
 
 /// Parse all wikilinks and embeds from content.
 pub fn parse_all_links(content: &str) -> Vec<Link> {
-    let code_ranges = find_code_block_ranges(content);
+    let code = CodeBlockLookup::new(&find_code_block_ranges(content));
+    let lines = LineIndex::new(content);
     let mut links = Vec::new();
 
     for cap in WIKILINK.captures_iter(content) {
@@ -53,7 +54,7 @@ pub fn parse_all_links(content: &str) -> Vec<Link> {
         let end = full_match.end();
 
         // Skip if inside code block
-        if is_in_code_block(start, &code_ranges) {
+        if code.in_code(start) {
             continue;
         }
 
@@ -64,10 +65,10 @@ pub fn parse_all_links(content: &str) -> Vec<Link> {
         let alias = cap.get(5).map(|m| m.as_str().to_string());
 
         // Calculate line number
-        let line = content[..start].matches('\n').count() + 1;
+        let line = lines.line_at(start);
 
         // Calculate column
-        let line_start = content[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_start = lines.line_start(start);
         let start_col = start - line_start;
         let end_col = end - line_start;
 

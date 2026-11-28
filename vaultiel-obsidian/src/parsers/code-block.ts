@@ -2,6 +2,10 @@
  * Code block detection for skipping parsing inside code.
  *
  * Ported from vaultiel-rs/src/parser/code_block.rs
+ *
+ * Every lookup here is linear or logarithmic in the note's size: notes with
+ * thousands of inline code spans are common (API docs, specs), and the task,
+ * link, tag and property parsers run on every note a view reads.
  */
 
 export interface CodeBlockRange {
@@ -21,17 +25,73 @@ const FENCE_OPEN = /^(`{3,}|~{3,})/gm;
 const INLINE_CODE_SINGLE = /`[^`\n]+`/g;
 const INLINE_CODE_DOUBLE = /``(?:[^`]|`[^`])*``/g;
 
-function countNewlines(s: string): number {
-  let count = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === "\n") count++;
+/** Maps string offsets to 1-indexed line numbers, built once per content. */
+export class LineIndex {
+  /** Offsets of the first character of each line; `starts[0]` is 0. */
+  private readonly starts: number[];
+
+  constructor(content: string) {
+    const starts = [0];
+    for (let i = content.indexOf("\n"); i !== -1; i = content.indexOf("\n", i + 1)) {
+      starts.push(i + 1);
+    }
+    this.starts = starts;
   }
-  return count;
+
+  /** The 1-indexed line containing `offset` (the number of newlines before it, plus one). */
+  lineAt(offset: number): number {
+    // Last line start <= offset.
+    let lo = 0;
+    let hi = this.starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.starts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  }
+}
+
+/** Index of the last range in `sorted` (by start, disjoint) whose start satisfies `pred`, or -1. */
+function lastStartingAtOrBefore(sorted: CodeBlockRange[], offset: number, inclusive: boolean): number {
+  let lo = 0;
+  let hi = sorted.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const s = sorted[mid]!.start;
+    if (inclusive ? s <= offset : s < offset) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * Whether [start, end) starts inside, or ends inside, a range of `sorted`
+ * (ascending by start, pairwise disjoint).
+ */
+function overlapsDisjoint(sorted: CodeBlockRange[], start: number, end: number): boolean {
+  const a = lastStartingAtOrBefore(sorted, start, true);
+  if (a !== -1 && start < sorted[a]!.end) return true;
+  const b = lastStartingAtOrBefore(sorted, end, false);
+  if (b !== -1 && end <= sorted[b]!.end) return true;
+  return false;
 }
 
 /** Find all code block and inline code ranges in content. */
 export function findCodeBlockRanges(content: string): CodeBlockRange[] {
-  const ranges: CodeBlockRange[] = [];
+  const lines = new LineIndex(content);
+  // Each list is found left to right without overlaps, so each is sorted and disjoint.
+  const fenced: CodeBlockRange[] = [];
+  const doubles: CodeBlockRange[] = [];
+  const singles: CodeBlockRange[] = [];
+  const range = (start: number, end: number, isFenced: boolean): CodeBlockRange => ({
+    start, end, startLine: lines.lineAt(start), endLine: lines.lineAt(end), isFenced,
+  });
 
   // Find fenced code blocks
   let pos = 0;
@@ -42,8 +102,8 @@ export function findCodeBlockRanges(content: string): CodeBlockRange[] {
 
     const absStart = openMatch.index;
     // Only match if at actual start of line (regex ^ handles this in multiline mode)
-    const fenceStr = openMatch[1];
-    const fenceChar = fenceStr[0];
+    const fenceStr = openMatch[1]!;
+    const fenceChar = fenceStr[0]!;
     const fenceLen = fenceStr.length;
 
     // Find end of opening line
@@ -58,16 +118,10 @@ export function findCodeBlockRanges(content: string): CodeBlockRange[] {
       const newlinePos = content.indexOf("\n", searchPos);
       if (newlinePos === -1) {
         // Check the last line
-        const lastLine = content.slice(searchPos);
-        const trimmed = lastLine.trim();
-        if (
-          trimmed.length >= fenceLen &&
-          [...trimmed].every((c) => c === fenceChar)
-        ) {
+        const trimmed = content.slice(searchPos).trim();
+        if (trimmed.length >= fenceLen && [...trimmed].every((c) => c === fenceChar)) {
           const absEnd = content.length;
-          const startLine = countNewlines(content.slice(0, absStart)) + 1;
-          const endLine = countNewlines(content.slice(0, absEnd)) + 1;
-          ranges.push({ start: absStart, end: absEnd, startLine, endLine, isFenced: true });
+          fenced.push(range(absStart, absEnd, true));
           pos = absEnd;
           foundClose = true;
         }
@@ -79,17 +133,11 @@ export function findCodeBlockRanges(content: string): CodeBlockRange[] {
         // Find end of this line
         const nextNewline = content.indexOf("\n", nextLineStart);
         const closeLineEnd = nextNewline === -1 ? content.length : nextNewline;
-        const closeLine = content.slice(nextLineStart, closeLineEnd);
-        const trimmed = closeLine.trim();
+        const trimmed = content.slice(nextLineStart, closeLineEnd).trim();
 
-        if (
-          trimmed.length >= fenceLen &&
-          [...trimmed].every((c) => c === fenceChar)
-        ) {
+        if (trimmed.length >= fenceLen && [...trimmed].every((c) => c === fenceChar)) {
           const absEnd = closeLineEnd;
-          const startLine = countNewlines(content.slice(0, absStart)) + 1;
-          const endLine = countNewlines(content.slice(0, absEnd)) + 1;
-          ranges.push({ start: absStart, end: absEnd, startLine, endLine, isFenced: true });
+          fenced.push(range(absStart, absEnd, true));
           pos = absEnd;
           foundClose = true;
           break;
@@ -109,10 +157,9 @@ export function findCodeBlockRanges(content: string): CodeBlockRange[] {
   while ((m = INLINE_CODE_DOUBLE.exec(content)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
-    if (ranges.some((r) => r.isFenced && start >= r.start && end <= r.end)) continue;
-    const startLine = countNewlines(content.slice(0, start)) + 1;
-    const endLine = countNewlines(content.slice(0, end)) + 1;
-    ranges.push({ start, end, startLine, endLine, isFenced: false });
+    const f = lastStartingAtOrBefore(fenced, start, true);
+    if (f !== -1 && end <= fenced[f]!.end) continue;
+    doubles.push(range(start, end, false));
   }
 
   // Find inline code with single backticks (not overlapping existing ranges)
@@ -120,20 +167,54 @@ export function findCodeBlockRanges(content: string): CodeBlockRange[] {
   while ((m = INLINE_CODE_SINGLE.exec(content)) !== null) {
     const start = m.index;
     const end = start + m[0].length;
-    if (
-      ranges.some(
-        (r) => (start >= r.start && start < r.end) || (end > r.start && end <= r.end),
-      )
-    ) {
-      continue;
-    }
-    const startLine = countNewlines(content.slice(0, start)) + 1;
-    const endLine = countNewlines(content.slice(0, end)) + 1;
-    ranges.push({ start, end, startLine, endLine, isFenced: false });
+    if (overlapsDisjoint(fenced, start, end) || overlapsDisjoint(doubles, start, end)) continue;
+    singles.push(range(start, end, false));
   }
 
+  const ranges = [...fenced, ...doubles, ...singles];
   ranges.sort((a, b) => a.start - b.start);
   return ranges;
+}
+
+/**
+ * Fast membership tests over the ranges of one content string. Build it once
+ * per parse and query it per match or per line, instead of scanning the
+ * ranges each time.
+ */
+export class CodeBlockLookup {
+  /** The union of all ranges, as sorted, disjoint [start, end) intervals. */
+  private readonly spans: Array<[number, number]> = [];
+  /** Lines inside a fenced block (1-indexed, inclusive of the fence lines). */
+  private readonly fencedLines = new Set<number>();
+
+  constructor(ranges: CodeBlockRange[]) {
+    const sorted = [...ranges].sort((a, b) => a.start - b.start);
+    for (const r of sorted) {
+      const last = this.spans[this.spans.length - 1];
+      if (last && r.start <= last[1]) last[1] = Math.max(last[1], r.end);
+      else this.spans.push([r.start, r.end]);
+      if (r.isFenced) for (let l = r.startLine; l <= r.endLine; l++) this.fencedLines.add(l);
+    }
+  }
+
+  /** Whether `offset` is inside any code range (same answer as {@link isInCodeBlock}). */
+  inCode(offset: number): boolean {
+    let lo = 0;
+    let hi = this.spans.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const [s, e] = this.spans[mid]!;
+      if (offset < s) hi = mid - 1;
+      else if (offset >= e) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  }
+
+  /** Whether `line` is inside a fenced block (same answer as {@link isLineInFencedCodeBlock}). */
+  inFencedLine(line: number): boolean {
+    return this.fencedLines.has(line);
+  }
 }
 
 /** Check if a byte offset is inside any code block. */

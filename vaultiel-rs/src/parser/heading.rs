@@ -1,6 +1,6 @@
 //! Heading parsing and slug generation.
 
-use crate::parser::code_block::{find_code_block_ranges, is_line_in_fenced_code_block};
+use crate::parser::code_block::{find_code_block_ranges, CodeBlockLookup};
 use crate::types::Heading;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -13,7 +13,7 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Parse all headings from content.
 pub fn parse_headings(content: &str) -> Vec<Heading> {
-    let code_ranges = find_code_block_ranges(content);
+    let code = CodeBlockLookup::new(&find_code_block_ranges(content));
     let mut headings = Vec::new();
     let mut slug_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -22,7 +22,7 @@ pub fn parse_headings(content: &str) -> Vec<Heading> {
         let line_num = line_idx + 1; // 1-indexed
 
         // Skip lines inside fenced code blocks
-        if is_line_in_fenced_code_block(line_num, &code_ranges) {
+        if code.in_fenced_line(line_num) {
             continue;
         }
 

@@ -34,11 +34,93 @@ static INLINE_CODE_DOUBLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"``(?:[^`]|`[^`])*``").unwrap()
 });
 
+/// Maps byte offsets to 1-indexed line numbers, built once per content.
+///
+/// Parsers look up the line of every match; counting newlines from the start of
+/// the content for each one is quadratic, and notes with thousands of inline
+/// code spans or links are common.
+pub struct LineIndex {
+    /// Byte offset of the first character of each line; `starts[0]` is 0.
+    starts: Vec<usize>,
+}
+
+impl LineIndex {
+    pub fn new(content: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(content.match_indices('\n').map(|(i, _)| i + 1));
+        Self { starts }
+    }
+
+    /// The 1-indexed line containing `offset` (newlines before it, plus one).
+    pub fn line_at(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&s| s <= offset)
+    }
+
+    /// Byte offset of the start of the line containing `offset`.
+    pub fn line_start(&self, offset: usize) -> usize {
+        self.starts[self.line_at(offset) - 1]
+    }
+}
+
+/// Fast membership tests over the ranges of one content string. Build it once
+/// per parse and query it per match or per line, instead of scanning the ranges.
+pub struct CodeBlockLookup {
+    /// The union of all ranges as sorted, disjoint `(start, end)` intervals.
+    spans: Vec<(usize, usize)>,
+    /// Lines inside a fenced block (1-indexed, fence lines included).
+    fenced_lines: std::collections::HashSet<usize>,
+}
+
+impl CodeBlockLookup {
+    pub fn new(ranges: &[CodeBlockRange]) -> Self {
+        let mut sorted: Vec<&CodeBlockRange> = ranges.iter().collect();
+        sorted.sort_by_key(|r| r.start);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut fenced_lines = std::collections::HashSet::new();
+        for r in sorted {
+            match spans.last_mut() {
+                Some(last) if r.start <= last.1 => last.1 = last.1.max(r.end),
+                _ => spans.push((r.start, r.end)),
+            }
+            if r.is_fenced {
+                fenced_lines.extend(r.start_line..=r.end_line);
+            }
+        }
+        Self { spans, fenced_lines }
+    }
+
+    /// Whether `offset` is inside any range (same answer as [`is_in_code_block`]).
+    pub fn in_code(&self, offset: usize) -> bool {
+        let i = self.spans.partition_point(|&(s, _)| s <= offset);
+        i > 0 && offset < self.spans[i - 1].1
+    }
+
+    /// Whether `line` is inside a fenced block (same answer as [`is_line_in_fenced_code_block`]).
+    pub fn in_fenced_line(&self, line: usize) -> bool {
+        self.fenced_lines.contains(&line)
+    }
+}
+
+/// Whether `[start, end)` starts inside, or ends inside, a range of `sorted`
+/// (ascending by start, pairwise disjoint).
+fn overlaps_disjoint(sorted: &[CodeBlockRange], start: usize, end: usize) -> bool {
+    let a = sorted.partition_point(|r| r.start <= start);
+    if a > 0 && start < sorted[a - 1].end {
+        return true;
+    }
+    let b = sorted.partition_point(|r| r.start < end);
+    b > 0 && end <= sorted[b - 1].end
+}
+
 /// Find all code block and inline code ranges in content.
 ///
 /// These ranges should be excluded when parsing for links, tags, etc.
 pub fn find_code_block_ranges(content: &str) -> Vec<CodeBlockRange> {
-    let mut ranges = Vec::new();
+    let lines = LineIndex::new(content);
+    // Each list is found left to right without overlaps, so each is sorted and disjoint.
+    let mut fenced: Vec<CodeBlockRange> = Vec::new();
+    let mut doubles: Vec<CodeBlockRange> = Vec::new();
+    let mut singles: Vec<CodeBlockRange> = Vec::new();
 
     // Find fenced code blocks by manually tracking opening and closing fences
     let mut pos = 0;
@@ -73,14 +155,11 @@ pub fn find_code_block_ranges(content: &str) -> Vec<CodeBlockRange> {
                             if trimmed.chars().all(|c| c == fence_char) && trimmed.len() >= fence_len {
                                 let abs_end = next_line_start + close_line_end;
 
-                                let start_line = content[..abs_start].matches('\n').count() + 1;
-                                let end_line = content[..abs_end].matches('\n').count() + 1;
-
-                                ranges.push(CodeBlockRange {
+                                fenced.push(CodeBlockRange {
                                     start: abs_start,
                                     end: abs_end,
-                                    start_line,
-                                    end_line,
+                                    start_line: lines.line_at(abs_start),
+                                    end_line: lines.line_at(abs_end),
                                     is_fenced: true,
                                 });
 
@@ -111,18 +190,16 @@ pub fn find_code_block_ranges(content: &str) -> Vec<CodeBlockRange> {
         let end = m.end();
 
         // Skip if inside a fenced code block
-        if ranges.iter().any(|r| r.is_fenced && start >= r.start && end <= r.end) {
+        let f = fenced.partition_point(|r| r.start <= start);
+        if f > 0 && end <= fenced[f - 1].end {
             continue;
         }
 
-        let start_line = content[..start].matches('\n').count() + 1;
-        let end_line = content[..end].matches('\n').count() + 1;
-
-        ranges.push(CodeBlockRange {
+        doubles.push(CodeBlockRange {
             start,
             end,
-            start_line,
-            end_line,
+            start_line: lines.line_at(start),
+            end_line: lines.line_at(end),
             is_fenced: false,
         });
     }
@@ -132,26 +209,23 @@ pub fn find_code_block_ranges(content: &str) -> Vec<CodeBlockRange> {
         let end = m.end();
 
         // Skip if overlapping with any existing range (fenced block or double backtick)
-        if ranges.iter().any(|r| {
-            // Check if this match overlaps with existing range
-            (start >= r.start && start < r.end) || (end > r.start && end <= r.end)
-        }) {
+        if overlaps_disjoint(&fenced, start, end) || overlaps_disjoint(&doubles, start, end) {
             continue;
         }
 
-        let start_line = content[..start].matches('\n').count() + 1;
-        let end_line = content[..end].matches('\n').count() + 1;
-
-        ranges.push(CodeBlockRange {
+        singles.push(CodeBlockRange {
             start,
             end,
-            start_line,
-            end_line,
+            start_line: lines.line_at(start),
+            end_line: lines.line_at(end),
             is_fenced: false,
         });
     }
 
     // Sort by start position
+    let mut ranges = fenced;
+    ranges.extend(doubles);
+    ranges.extend(singles);
     ranges.sort_by_key(|r| r.start);
 
     ranges
@@ -228,5 +302,40 @@ inner
         assert!(!is_in_code_block(0, &ranges)); // 'b' in 'before'
         assert!(is_in_code_block(8, &ranges)); // 'c' in 'code'
         assert!(!is_in_code_block(14, &ranges)); // 'a' in 'after'
+    }
+
+    #[test]
+    fn test_line_index_matches_newline_count() {
+        let content = "ab\ncd\n\nef";
+        let idx = LineIndex::new(content);
+        for i in 0..=content.len() {
+            assert_eq!(idx.line_at(i), content[..i].matches('\n').count() + 1, "offset {i}");
+            assert_eq!(idx.line_start(i), content[..i].rfind('\n').map(|j| j + 1).unwrap_or(0));
+        }
+    }
+
+    #[test]
+    fn test_lookup_matches_linear_scans() {
+        let content = "intro `one` and ``two `x` two``\n```ts\nconst a = `inside`;\n```\nafter `three`";
+        let ranges = find_code_block_ranges(content);
+        let lookup = CodeBlockLookup::new(&ranges);
+        for i in 0..=content.len() {
+            assert_eq!(lookup.in_code(i), is_in_code_block(i, &ranges), "offset {i}");
+        }
+        for l in 0..=6 {
+            assert_eq!(lookup.in_fenced_line(l), is_line_in_fenced_code_block(l, &ranges), "line {l}");
+        }
+    }
+
+    #[test]
+    fn test_many_inline_spans_parse_quickly() {
+        // Line numbers used to be found by counting newlines from the start of
+        // the content for every span: quadratic in a spec-like note.
+        let content: String = (0..20_000).map(|i| format!("call `fn_{i}(x)` then `g_{i}`\n")).collect();
+        let t0 = std::time::Instant::now();
+        let ranges = find_code_block_ranges(&content);
+        assert_eq!(ranges.len(), 40_000);
+        assert_eq!(ranges.last().unwrap().start_line, 20_000);
+        assert!(t0.elapsed().as_millis() < 500, "took {:?}", t0.elapsed());
     }
 }

@@ -5,7 +5,7 @@
  */
 
 import type { BlockId } from "../types.js";
-import { findCodeBlockRanges, isLineInFencedCodeBlock } from "./code-block.js";
+import { CodeBlockLookup, findCodeBlockRanges } from "./code-block.js";
 
 // Block ID at end of line: whitespace, ^, then alphanumeric/hyphen/underscore
 const BLOCK_ID = /\s+\^([a-zA-Z0-9_-]+)\s*$/;
@@ -31,7 +31,7 @@ function determineBlockType(line: string): string {
 
 /** Parse all block IDs from content. */
 export function parseBlockIds(content: string): BlockId[] {
-  const codeRanges = findCodeBlockRanges(content);
+  const code = new CodeBlockLookup(findCodeBlockRanges(content));
   const blockIds: BlockId[] = [];
 
   const lines = content.split("\n");
@@ -40,7 +40,7 @@ export function parseBlockIds(content: string): BlockId[] {
     const line = lines[lineIdx];
 
     // Skip lines inside fenced code blocks
-    if (isLineInFencedCodeBlock(lineNum, codeRanges)) continue;
+    if (code.inFencedLine(lineNum)) continue;
 
     const match = BLOCK_ID.exec(line);
     if (!match) continue;
