@@ -108,3 +108,7 @@ subcommand requires `--vault <path>`.
 - **Rust** is the core language. Use idiomatic Rust patterns.
 - Prioritize correctness over performance.
 - Match Obsidian's behavior where possible (link resolution, tag parsing, etc.).
+- **The parsers exist twice**: Rust in `vaultiel-rs/src/parser/` and a TypeScript port in
+  `vaultiel-obsidian/src/parsers/`. They must produce the same results, so change both
+  together. Look up lines and code spans through `LineIndex` / `CodeBlockLookup`
+  (`code_block.rs` / `code-block.ts`), built once per parse, not per-match scans.
